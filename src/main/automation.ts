@@ -13,6 +13,8 @@
  * - `Page.reload` runs `location.reload()`: on a webview, Chromium would reload the app window.
  * - `Storage.getCookies` and `Storage.setCookies` without a context use the silo's cookie store.
  * - `Browser.close` and `Browser.setDownloadBehavior` are answered here and never reach Chromium.
+ * A page's own endpoint (`/devtools/page/<id>`) is a session on that page through the browser
+ * endpoint, under the same rules as a page session there.
  *
  * Nothing here may throw into the main process: a crash there takes every silo down.
  */
@@ -22,7 +24,7 @@ import { createServer, get, type IncomingMessage, type ServerResponse } from 'ht
 import type { Duplex } from 'stream'
 import { existsSync, readFileSync } from 'fs'
 import { join } from 'path'
-import { WebSocket, WebSocketServer, type RawData } from 'ws'
+import { WebSocket, WebSocketServer } from 'ws'
 import { getCachedState } from './store'
 
 interface SiloPort {
@@ -63,6 +65,9 @@ interface RendererResult {
 const MAX_MESSAGE = 512 * 1024 * 1024
 const LOOKUP_MS = 2000
 const NEW_TAB_MS = 10_000
+/** Per silo, the tab being opened: a new tab is told apart from the ones before it, so two
+ *  opening at once would both take the first to appear */
+const opening = new Map<string, Promise<void>>()
 
 let config: AutomationConfig | null = null
 
@@ -313,8 +318,7 @@ function servePort(entry: SiloPort, internalPort: number): void {
       }
       wss.handleUpgrade(req, socket, head, (client) => {
         socket.on('error', () => client.terminate())
-        if (page) void openPageBridge(client, entry, internalPort, page[1])
-        else new BrowserBridge(client, entry, internalPort)
+        new BrowserBridge(client, entry, internalPort, page?.[1])
       })
     } catch (err) {
       console.error('[automation] upgrade:', err)
@@ -408,74 +412,25 @@ function pair(client: WebSocket, upstream: WebSocket): void {
   upstream.on('error', closeBoth)
 }
 
-// ── A page endpoint (/devtools/page/<id>): straight through, except reload and close ──
-
-async function openPageBridge(
-  client: WebSocket,
-  entry: SiloPort,
-  internalPort: number,
-  targetId: string
-): Promise<void> {
-  try {
-    const groupId = findGroupId(entry.silo)
-    const wc = groupId ? await webviewOfTarget(groupId, targetId) : null
-    if (!groupId || !wc) {
-      client.close(1011, 'No such page in this silo')
-      return
+/** Opens a child tab in the silo and finds it: the one webview that wasn't there before */
+async function openTab(
+  groupId: string,
+  url: string
+): Promise<{ targetId: string; deadline: number } | string> {
+  const ses = siloSession(groupId)
+  const before = new Set(siloWebviews(ses).map((wc) => wc.id))
+  const answer = await askWindow({ op: 'open', groupId, url })
+  if (answer.error) return answer.error
+  const deadline = Date.now() + NEW_TAB_MS
+  while (Date.now() < deadline) {
+    for (const wc of siloWebviews(ses)) {
+      if (before.has(wc.id)) continue
+      const target = await lookupTarget(wc)
+      if (target) return { targetId: target.targetId, deadline }
     }
-    const upstream = connectUpstream(internalPort, `/devtools/page/${targetId}`)
-    pair(client, upstream)
-    const queued: RawData[] = []
-    const emptyReplies = new Set<number>()
-    const toUpstream = (data: RawData | string): void => {
-      if (upstream.readyState === WebSocket.OPEN) upstream.send(data)
-      else if (upstream.readyState === WebSocket.CONNECTING) queued.push(data as RawData)
-    }
-    upstream.on('open', () => queued.splice(0).forEach((data) => upstream.send(data)))
-    client.on('message', (data) => {
-      try {
-        const msg = JSON.parse(data.toString()) as Message
-        if (!msg.sessionId && msg.method === 'Page.reload' && typeof msg.id === 'number') {
-          emptyReplies.add(msg.id)
-          return toUpstream(
-            JSON.stringify({
-              id: msg.id,
-              method: 'Runtime.evaluate',
-              params: { expression: 'location.reload()' }
-            })
-          )
-        }
-        if (!msg.sessionId && msg.method === 'Page.close' && typeof msg.id === 'number') {
-          const id = msg.id
-          void askWindow({ op: 'close', webContentsId: wc.id }).then(() => {
-            if (client.readyState === WebSocket.OPEN)
-              client.send(JSON.stringify({ id, result: {} }))
-          })
-          return
-        }
-      } catch {
-        // not JSON: Chromium answers it
-      }
-      toUpstream(data)
-    })
-    upstream.on('message', (data) => {
-      if (emptyReplies.size) {
-        try {
-          const msg = JSON.parse(data.toString()) as Message
-          if (typeof msg.id === 'number' && emptyReplies.delete(msg.id)) {
-            client.send(JSON.stringify(msg.error ? msg : { id: msg.id, result: {} }))
-            return
-          }
-        } catch {
-          // passes through
-        }
-      }
-      if (client.readyState === WebSocket.OPEN) client.send(data.toString())
-    })
-  } catch (err) {
-    console.error('[automation] page:', err)
-    client.terminate()
+    await delay(50)
   }
+  return 'The new tab did not appear'
 }
 
 // ── The browser endpoint: the silo seen as a whole browser ──
@@ -515,18 +470,28 @@ class BrowserBridge {
   private autoAttach = false
   private attachWaiters = new Map<string, () => void>()
   private events: Promise<void> = Promise.resolve()
+  /** A page endpoint: the session on that page stands for the client's root */
+  private pageSession: string | null = null
+  /** What a page endpoint's client sent before its session was there */
+  private pageQueue: string[] | null = null
 
   constructor(
     private client: WebSocket,
     private entry: SiloPort,
-    internalPort: number
+    internalPort: number,
+    /** Set for a page endpoint (`/devtools/page/<id>`) */
+    private pageTarget?: string
   ) {
+    if (pageTarget) this.pageQueue = []
     client.on('message', (data) => {
-      void this.fromClient(data.toString()).catch((err) =>
-        console.error('[automation] request:', err)
-      )
+      if (this.pageQueue) this.pageQueue.push(data.toString())
+      else this.handle(data.toString())
     })
     void this.connect(internalPort)
+  }
+
+  private handle(text: string): void {
+    void this.fromClient(text).catch((err) => console.error('[automation] request:', err))
   }
 
   /** Chromium's browser endpoint needs its own id: read it from /json/version */
@@ -551,15 +516,47 @@ class BrowserBridge {
           .then(() => this.fromChromium(msg))
           .catch((err) => console.error('[automation] event:', err))
       })
+      if (this.pageTarget) await this.attachPage(this.pageTarget)
     } catch (err) {
       console.error('[automation] connect:', err)
       this.client.terminate()
     }
   }
 
+  /** Chromium's own page endpoint drops a webview's connection; a session on it works */
+  private async attachPage(targetId: string): Promise<void> {
+    const groupId = this.groupId()
+    const wc = groupId ? await webviewOfTarget(groupId, targetId) : null
+    const answer = wc ? await this.call('Target.attachToTarget', { targetId, flatten: true }) : null
+    const sessionId = answer?.result?.sessionId
+    // Its attach event, handled before the answer, keeps it as one of this silo's pages
+    if (typeof sessionId !== 'string' || !this.pageSessions.has(sessionId)) {
+      this.client.close(1011, 'No such page in this silo')
+      return
+    }
+    this.pageSession = sessionId
+    const queued = this.pageQueue ?? []
+    this.pageQueue = null
+    queued.forEach((text) => this.handle(text))
+  }
+
   // ── Sending ──
 
   private toClient(msg: Message): void {
+    if (this.pageTarget) {
+      // A page endpoint's client is the page: what the browser says is not for it
+      if (!msg.sessionId) {
+        const params = msg.params ?? {}
+        if (msg.method === 'Target.detachedFromTarget' && params.sessionId === this.pageSession) {
+          this.client.close()
+        }
+        return
+      }
+      if (msg.sessionId === this.pageSession) {
+        msg = { ...msg }
+        delete msg.sessionId
+      }
+    }
     if (this.client.readyState === WebSocket.OPEN) this.client.send(JSON.stringify(msg))
   }
 
@@ -614,6 +611,11 @@ class BrowserBridge {
     return findGroupId(this.entry.silo)
   }
 
+  private async context(): Promise<string | null> {
+    const groupId = this.groupId()
+    return groupId ? siloContext(groupId) : null
+  }
+
   private async isSilo(info: TargetInfo | undefined): Promise<boolean> {
     if (!info || this.hidden.has(info.targetId) || !info.browserContextId) return false
     const groupId = this.groupId()
@@ -657,7 +659,12 @@ class BrowserBridge {
       if (msg.method === 'Target.targetCreated' || msg.method === 'Target.targetInfoChanged') {
         const info = params.targetInfo as TargetInfo
         if (!(await this.isSilo(info))) return
+        this.known.add(info.targetId)
         return this.toClient({ ...msg, params: { ...params, targetInfo: asPage(info) } })
+      }
+      if (msg.method === 'Target.targetDestroyed' || msg.method === 'Target.targetCrashed') {
+        if (this.known.has(String(params.targetId))) this.toClient(msg)
+        return
       }
       if (msg.method === 'Target.attachedToTarget') this.childSessions.add(String(params.sessionId))
       if (msg.method === 'Target.detachedFromTarget') {
@@ -731,6 +738,7 @@ class BrowserBridge {
       return
     }
     if (typeof msg.id !== 'number' || typeof msg.method !== 'string') return
+    if (this.pageSession && !msg.sessionId) msg.sessionId = this.pageSession
     const params = msg.params ?? {}
 
     if (!this.isBrowserLevel(msg.sessionId)) {
@@ -752,6 +760,21 @@ class BrowserBridge {
       // On a page these act on the silo's whole partition, and a silo's cookies are its account
       if (msg.method === 'Storage.clearCookies' || msg.method === 'Network.clearBrowserCookies') {
         return this.fail(msg, "Clearing a silo's cookies would sign it out: not available")
+      }
+      // A site's data with its cookies, the same
+      if (
+        (msg.method === 'Storage.clearDataForOrigin' ||
+          msg.method === 'Storage.clearDataForStorageKey') &&
+        /\b(all|cookies)\b/.test(String(params.storageTypes))
+      ) {
+        return this.fail(msg, "Clearing a silo's cookies would sign it out: not available")
+      }
+      // A page reaches any context it names (Storage.getCookies, for one): only the silo's own
+      if (
+        params.browserContextId !== undefined &&
+        params.browserContextId !== (await this.context())
+      ) {
+        return this.fail(msg, 'A silo is one browser context: new contexts are not supported')
       }
       // Target and Browser answer on a page session as they do on the root, reaching every
       // target and Silo's window: the same rules apply, below
@@ -780,6 +803,7 @@ class BrowserBridge {
       case 'Target.disposeBrowserContext':
         return this.fail(msg, 'A silo is one browser context: new contexts are not supported')
       case 'Target.attachToBrowserTarget':
+        if (this.pageSession) return this.fail(msg, 'Not available on a page endpoint')
         return this.forward(msg, async (answer) => {
           const sessionId = answer.result?.sessionId
           if (typeof sessionId === 'string') this.browserSessions.add(sessionId)
@@ -840,8 +864,9 @@ class BrowserBridge {
       case 'Storage.clearCookies':
         return this.cookies(msg)
       default:
-        // Storage or Fetch without a page means the default context or every target: Silo's own window too
-        if (msg.method.startsWith('Storage.') || msg.method.startsWith('Fetch.')) {
+        // Storage, Fetch or Network without a page means the default context or every target: Silo's
+        // own window too
+        if (/^(Storage|Fetch|Network)\./.test(msg.method)) {
           return this.fail(msg, 'Not available through a silo')
         }
         // Anything else that names a target or a context only gets through for this silo's own
@@ -860,22 +885,19 @@ class BrowserBridge {
   private async createTarget(url: string): Promise<Reply | string> {
     const groupId = this.groupId()
     if (!groupId) return `No silo named "${this.entry.silo}"`
-    const ses = siloSession(groupId)
-    const before = new Set(siloWebviews(ses).map((wc) => wc.id))
-    const answer = await askWindow({ op: 'open', groupId, url })
-    if (answer.error) return answer.error
-    const deadline = Date.now() + NEW_TAB_MS
-    while (Date.now() < deadline) {
-      for (const wc of siloWebviews(ses)) {
-        if (before.has(wc.id)) continue
-        const target = await lookupTarget(wc)
-        if (!target) continue
-        await this.attached(target.targetId, deadline)
-        return { targetId: target.targetId }
-      }
-      await delay(50)
-    }
-    return 'The new tab did not appear'
+    const found = (opening.get(groupId) ?? Promise.resolve()).then(() => openTab(groupId, url))
+    const turn = found.then(
+      () => undefined,
+      () => undefined
+    )
+    opening.set(groupId, turn)
+    void turn.then(() => {
+      if (opening.get(groupId) === turn) opening.delete(groupId)
+    })
+    const tab = await found
+    if (typeof tab === 'string') return tab
+    await this.attached(tab.targetId, tab.deadline)
+    return { targetId: tab.targetId }
   }
 
   /** With auto-attach on, the client hears of a new target before the answer that names it */
