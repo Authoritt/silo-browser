@@ -213,6 +213,7 @@ const pendingOverride = new Map<number, Promise<unknown>>()
 
 interface Allowlist {
   all: boolean
+  self: boolean
   origins: Set<string>
 }
 
@@ -258,7 +259,11 @@ function delegations(value: string): Map<string, Allowlist> {
       const origin = item.startsWith('"') ? originOf(item.slice(1, -1)) : undefined
       if (origin) origins.add(origin)
     }
-    out.set(feature.toLowerCase(), { all: items.includes('*'), origins })
+    out.set(feature.toLowerCase(), {
+      all: items.includes('*'),
+      self: items.includes('self'),
+      origins
+    })
   }
   return out
 }
@@ -290,13 +295,18 @@ export function installClientHintHeaders(ses: Session): void {
   ses.webRequest.onHeadersReceived((details, callback) => {
     const headers = details.responseHeaders ?? {}
     const origin = originOf(details.url)
+    // What the request went out with: a Clear-Site-Data in this same response doesn't change that
+    const before = origin ? requested.get(origin) : undefined
     const clear = headerValue(headers, 'clear-site-data')
     if (origin && clear && /"(clientHints|cookies|\*)"/.test(clear)) {
       requested.delete(origin)
       delegated.delete(origin)
+      // A later visit starts over, Critical-CH retry included
+      for (const key of retried) {
+        if (originOf(key.slice(key.indexOf(' ') + 1)) === origin) retried.delete(key)
+      }
     }
     if (origin && details.resourceType === 'mainFrame') {
-      const before = requested.get(origin)
       const accept = headerValue(headers, 'accept-ch')
       if (accept !== undefined) requested.set(origin, hintNames(accept))
       delegated.set(origin, delegations(headerValue(headers, 'permissions-policy') ?? ''))
@@ -385,10 +395,15 @@ export function installClientHintHeaders(ses: Session): void {
         : (originOf(webContents.fromId(contentsId)?.getURL() ?? '') ?? origin)
     const asked = requested.get(top)
     if (!asked) return () => false
-    if (top === origin) return (name) => asked.has(name)
+    // The navigation itself only goes by Accept-CH; the document's policy covers what it loads
+    if (resourceType === 'mainFrame' || contentsId === undefined) return (name) => asked.has(name)
     const policy = delegated.get(top)
     return (name) => {
       const allow = policy?.get(name.replace(/^sec-/, ''))
+      // Without a policy for the hint its default allowlist is self
+      if (top === origin) {
+        return asked.has(name) && (!allow || allow.all || allow.self || allow.origins.has(origin))
+      }
       return asked.has(name) && !!allow && (allow.all || allow.origins.has(origin))
     }
   }
