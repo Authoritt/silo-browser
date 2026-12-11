@@ -653,6 +653,12 @@ class BrowserBridge {
     if (!this.isBrowserLevel(msg.sessionId)) {
       const sessionId = msg.sessionId as string
       if (!this.pageSessions.has(sessionId) && !this.childSessions.has(sessionId)) return
+      // Target discovery on a page session reports every target, not only the page's own
+      if (msg.method === 'Target.targetCreated' || msg.method === 'Target.targetInfoChanged') {
+        const info = params.targetInfo as TargetInfo
+        if (!(await this.isSilo(info))) return
+        return this.toClient({ ...msg, params: { ...params, targetInfo: asPage(info) } })
+      }
       if (msg.method === 'Target.attachedToTarget') this.childSessions.add(String(params.sessionId))
       if (msg.method === 'Target.detachedFromTarget') {
         this.childSessions.delete(String(params.sessionId))
@@ -743,14 +749,15 @@ class BrowserBridge {
       if (page && msg.method === 'Page.close') {
         return this.reply(msg, await this.closeTarget(page.targetId))
       }
-      // The Browser domain also answers on a page session: Silo's window and process stay Silo's
-      if (msg.method === 'Browser.setWindowBounds' || msg.method === 'Browser.close') {
-        return this.reply(msg, {})
+      // On a page these act on the silo's whole partition, and a silo's cookies are its account
+      if (msg.method === 'Storage.clearCookies' || msg.method === 'Network.clearBrowserCookies') {
+        return this.fail(msg, "Clearing a silo's cookies would sign it out: not available")
       }
-      if (msg.method === 'Browser.crash' || msg.method === 'Browser.crashGpuProcess') {
-        return this.fail(msg, 'Not available through a silo')
+      // Target and Browser answer on a page session as they do on the root, reaching every
+      // target and Silo's window: the same rules apply, below
+      if (!msg.method.startsWith('Target.') && !msg.method.startsWith('Browser.')) {
+        return this.forward(msg)
       }
-      return this.forward(msg)
     }
 
     switch (msg.method) {
