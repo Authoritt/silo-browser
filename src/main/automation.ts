@@ -743,13 +743,27 @@ class BrowserBridge {
       if (page && msg.method === 'Page.close') {
         return this.reply(msg, await this.closeTarget(page.targetId))
       }
+      // The Browser domain also answers on a page session: Silo's window and process stay Silo's
+      if (msg.method === 'Browser.setWindowBounds' || msg.method === 'Browser.close') {
+        return this.reply(msg, {})
+      }
+      if (msg.method === 'Browser.crash' || msg.method === 'Browser.crashGpuProcess') {
+        return this.fail(msg, 'Not available through a silo')
+      }
       return this.forward(msg)
     }
 
     switch (msg.method) {
+      // Closing is Silo's, and its window stays where it was put (automation runs it off screen)
       case 'Browser.close':
       case 'Browser.setDownloadBehavior':
+      case 'Browser.setWindowBounds':
         return this.reply(msg, {})
+      // Chromium can't find a silo's context by id, and without one these would apply to Silo's window
+      case 'Browser.grantPermissions':
+      case 'Browser.resetPermissions':
+      case 'Browser.setPermission':
+        return this.fail(msg, 'Not available through a silo: permissions are asked in Silo')
       case 'Browser.crash':
       case 'Browser.crashGpuProcess':
         return this.fail(msg, 'Not available through a silo')
@@ -819,8 +833,17 @@ class BrowserBridge {
       case 'Storage.clearCookies':
         return this.cookies(msg)
       default:
-        // Storage without a page means the default context: Silo's own window
-        if (msg.method.startsWith('Storage.')) return this.fail(msg, 'Not available through a silo')
+        // Storage or Fetch without a page means the default context or every target: Silo's own window too
+        if (msg.method.startsWith('Storage.') || msg.method.startsWith('Fetch.')) {
+          return this.fail(msg, 'Not available through a silo')
+        }
+        // Anything else that names a target or a context only gets through for this silo's own
+        if (params.browserContextId !== undefined) {
+          return this.fail(msg, 'A silo is one browser context: new contexts are not supported')
+        }
+        if (params.targetId !== undefined && !(await this.isSiloTarget(params.targetId))) {
+          return this.fail(msg, 'No target with given id found')
+        }
         return this.forward(msg)
     }
   }
