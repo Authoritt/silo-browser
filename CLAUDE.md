@@ -67,6 +67,7 @@ sign users out).
 - `electron.vite.config.ts` — Unified Vite config (main + preload + renderer)
 - `src/main/index.ts` — Main process entry, frameless BrowserWindow (traffic lights on macOS, title bar overlay on Windows/Linux), permissions, webview context menu
 - `src/main/client-hints.ts` — Client hints (`Sec-CH-UA*` headers, `navigator.userAgentData`) that match each silo's user agent; set on every page through its `webContents.debugger`
+- `src/main/automation.ts` — Fork only (`agentes`): per-silo CDP ports from `automation.json` in userData (`{ internalPort, silos: [{ silo, port }] }`); each port shows one silo as a whole browser to Playwright `connectOverCDP` (targets filtered by browser context, new pages = child tabs, cookies from the silo's session, `Page.reload` → `location.reload()`, `Browser.close` answered here)
 - `src/main/menu.ts` — App menu + accelerators (each sends `shortcut:*` to the renderer), custom tab shortcuts, Ctrl+Tab handling
 - `src/preload/webview.ts` — Sandboxed webview preload: focus/dialog guards, external protocols, back/forward keys + mouse buttons, camera/mic relay
 - `src/preload/media-capture.ts` — Main-world getUserMedia/getDisplayMedia wrapper that reports camera/mic/screen use
@@ -164,11 +165,12 @@ Most are app-menu accelerators (`src/main/menu.ts`) so they work while a page ha
 - `sync:ready` / `sync:get-status` / `sync:choose-folder` / `sync:start` / `sync:stop` / `sync:resolve-removal` /
   `sync:sync-now` / `sync:open-folder` / `sync:list-restore-points` / `sync:restore` — Folder sync (renderer → main)
 - `sync:status` / `sync:patch` — Folder sync status and changes from other computers (main → renderer)
+- `automation:request` / `automation:reply` — A CDP client on a silo's automation port opens or closes a child tab (main ⇄ renderer)
 
 ## Conventions
 - Component names: `TheSidebar.vue` for singletons, `SidebarGroup.vue` for reusable
 - Pinia stores: Composition API style with `defineStore('name', () => {})`
-- IPC channels prefixed: `store:`, `shell:`, `dialog:`, `window:`, `menu:`, `sync:`; main → renderer menu accelerators use `shortcut:`
+- IPC channels prefixed: `store:`, `shell:`, `dialog:`, `window:`, `menu:`, `sync:`, `automation:`; main → renderer menu accelerators use `shortcut:`
 - UUID generation: `crypto.randomUUID()` (available in Electron's renderer)
 - Tailwind only in renderer (not main/preload)
 - Types shared via `src/renderer/src/types/index.ts`

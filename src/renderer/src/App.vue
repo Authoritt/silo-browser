@@ -13,7 +13,7 @@ import {
 import { useAppTheme } from '@renderer/composables/useAppTheme'
 import { navigateWebview } from '@renderer/composables/usePageMessages'
 import { isMac } from '@renderer/utils/platform'
-import type { TabItem } from '@renderer/types'
+import type { AutomationRequest, AutomationResult, TabItem } from '@renderer/types'
 import TheSidebar from '@renderer/components/sidebar/TheSidebar.vue'
 import TheNavigationBar from '@renderer/components/content/TheNavigationBar.vue'
 import TheContentArea from '@renderer/components/content/TheContentArea.vue'
@@ -113,6 +113,10 @@ onMounted(async () => {
 
   // Pop-up tabs: window.open / target=_blank links and "Open Link in New Tab"
   window.api.onOpenInNewTab((url: string, sourceId?: number) => openPopup(url, sourceId))
+  // Automation ports (main/automation.ts): a CDP client opens or closes a tab in a silo
+  window.api.onAutomationRequest((request) =>
+    window.api.automationReply(request.id, answerAutomation(request))
+  )
 
   window.api.onUpdateDownloaded((version: string) => uiStore.showUpdateDialog(version))
   window.api.onUpdaterFallbackAvailable((version: string) =>
@@ -216,6 +220,24 @@ function openPopup(url: string, sourceId?: number): void {
     openerId,
     activate: parent.id === groupsStore.activeTabId
   })
+}
+
+// A tab a CDP client asks for: a background child tab of the silo's active (or first) tab
+function answerAutomation(request: AutomationRequest): AutomationResult {
+  if (request.op === 'open') {
+    const group = groupsStore.groups.find((g) => g.id === request.groupId)
+    if (!group) return { error: 'No such silo' }
+    const tabs = groupsStore.sortedTabsOf(group)
+    const parent = tabs.find((t) => t.id === groupsStore.activeTabId) ?? tabs[0]
+    if (!parent) return { error: 'The silo has no tabs to open one from' }
+    const child = topbarStore.addChildTab(parent.id, group.id, request.url, { activate: false })
+    return { childId: child.id }
+  }
+  // Only child tabs close: a sidebar tab is the user's
+  const owner = webviewRegistry.findByWebContentsId(request.webContentsId)
+  if (owner?.kind !== 'child') return { closed: false }
+  topbarStore.removeChildTab(owner.childId)
+  return { closed: true }
 }
 
 // Switching, adding or closing a tab gives keyboard focus to the page now shown (like Chrome), so

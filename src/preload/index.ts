@@ -236,7 +236,12 @@ const api = {
   onSyncStatus: (callback: (status: unknown) => void): void => listen('sync:status', callback),
   removeSyncStatusListener: (): void => unlisten('sync:status'),
   onSyncPatch: (callback: (patch: unknown) => void): void => listen('sync:patch', callback),
-  removeSyncPatchListener: (): void => unlisten('sync:patch')
+  removeSyncPatchListener: (): void => unlisten('sync:patch'),
+  // Automation ports (main/automation.ts): open or close a child tab for a CDP client
+  onAutomationRequest: (callback: (request: unknown) => void): void =>
+    listen('automation:request', callback),
+  automationReply: (id: number, result: unknown): void =>
+    ipcRenderer.send('automation:reply', id, result)
 }
 
 if (process.contextIsolated) {

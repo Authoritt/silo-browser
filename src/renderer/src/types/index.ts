@@ -136,3 +136,14 @@ export interface DisplayMediaPickRequest {
   origin: string
   sources: DisplayMediaSource[]
 }
+
+/** From main/automation.ts: a CDP client wants a child tab opened or closed */
+export type AutomationRequest =
+  | { id: number; op: 'open'; groupId: string; url: string }
+  | { id: number; op: 'close'; webContentsId: number }
+
+export interface AutomationResult {
+  error?: string
+  childId?: string
+  closed?: boolean
+}

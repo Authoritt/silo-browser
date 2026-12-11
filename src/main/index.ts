@@ -17,9 +17,14 @@ import { handleTabCycleKey, installAppMenu, sendShortcut } from './menu'
 import { MEDIA_CAPTURE_SUBFRAME_SCRIPT } from '../preload/media-capture'
 import { initAutoUpdater } from './updater'
 import { applyClientHintsToPage, installClientHintHeaders, learnBaseMetadata } from './client-hints'
+import { prepareAutomation, startAutomation } from './automation'
 import { attachSyncWindow, initSync } from './sync'
 import { getCachedState, loadState, saveState, LIGHT_SHADE_HEX, DARK_SHADE_HEX } from './store'
 import icon from '../../resources/icon.png?asset'
+
+// Per-silo automation ports (automation.json): must run before ready, as it may open
+// Chromium's debugging port
+prepareAutomation()
 
 function createWindow(): BrowserWindow {
   const state = getCachedState()
@@ -616,6 +621,7 @@ app.whenReady().then(() => {
   const initialState = getCachedState()
   nativeTheme.themeSource = initialState.themeMode as 'dark' | 'light' | 'system'
   registerIpcHandlers()
+  startAutomation()
   const mainWindow = createWindow()
   mainWindow.webContents.once('dom-ready', () => void learnBaseMetadata(mainWindow.webContents))
   attachSyncWindow(mainWindow)

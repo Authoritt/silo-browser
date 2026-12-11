@@ -1,5 +1,11 @@
 import { ElectronAPI } from '@electron-toolkit/preload'
-import type { AppState, DisplayMediaPickRequest, GroupItem } from '../renderer/src/types'
+import type {
+  AppState,
+  AutomationRequest,
+  AutomationResult,
+  DisplayMediaPickRequest,
+  GroupItem
+} from '../renderer/src/types'
 import type { SyncPatch } from '../shared/sync-model'
 import type { FolderSummary, JoinMode, RestorePointInfo, SyncStatus } from '../shared/sync-types'
 
@@ -117,6 +123,8 @@ export interface SiloApi {
   removeSyncStatusListener: () => void
   onSyncPatch: (callback: (patch: SyncPatch) => void) => void
   removeSyncPatchListener: () => void
+  onAutomationRequest: (callback: (request: AutomationRequest) => void) => void
+  automationReply: (id: number, result: AutomationResult) => void
 }
 
 declare global {
