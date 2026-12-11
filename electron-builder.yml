@@ -16,6 +16,10 @@ files:
   - '!scripts/*'
   - '!docs/**'
   - '!**/*.map'
+  # Local working folders of this fork (tests, logs, agent settings): never packaged, and a log being
+  # written during the build would corrupt app.asar
+  - '!.work{,/**}'
+  - '!.claude{,/**}'
 asarUnpack:
   - resources/**
 win:
