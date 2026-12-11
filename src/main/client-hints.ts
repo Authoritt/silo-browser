@@ -222,6 +222,8 @@ interface SessionHints {
   requested: Map<string, Set<string>>
   // What each top-level origin's document delegates to other origins (Permissions-Policy ch-ua-*)
   delegated: Map<string, Map<string, Allowlist>>
+  // Navigations already retried for Critical-CH, so a server that never gets enough can't loop
+  retried: Set<string>
 }
 const sessionHints = new WeakMap<Session, SessionHints>()
 
@@ -268,11 +270,12 @@ function delegations(value: string): Map<string, Allowlist> {
   return out
 }
 
-/** Forgets every origin's Accept-CH and delegation, as when the silo's data is cleared. */
+/** Forgets every origin's Accept-CH, delegation and Critical-CH retry, as when the silo's data is cleared. */
 export function clearClientHintPreferences(ses: Session): void {
   const hints = sessionHints.get(ses)
   hints?.requested.clear()
   hints?.delegated.clear()
+  hints?.retried.clear()
 }
 
 /**
@@ -286,11 +289,9 @@ export function clearClientHintPreferences(ses: Session): void {
  * Clear-Site-Data ("clientHints", "cookies" or "*") forgets the origin's choice.
  */
 export function installClientHintHeaders(ses: Session): void {
-  const hints: SessionHints = { requested: new Map(), delegated: new Map() }
+  const hints: SessionHints = { requested: new Map(), delegated: new Map(), retried: new Set() }
   sessionHints.set(ses, hints)
-  const { requested, delegated } = hints
-  // Navigations already retried for Critical-CH, so a server that never gets enough can't loop
-  const retried = new Set<string>()
+  const { requested, delegated, retried } = hints
 
   ses.webRequest.onHeadersReceived((details, callback) => {
     const headers = details.responseHeaders ?? {}
