@@ -23,11 +23,14 @@ export function getNotificationInjectionScript(enabled: boolean, tabId?: string)
       });
       SiloNotification.prototype = OrigNotification.prototype;
       window.Notification = SiloNotification;
-      const origShow = ServiceWorkerRegistration.prototype.showNotification;
-      ServiceWorkerRegistration.prototype.showNotification = function(...args) {
-        if (!window.__siloNotifEnabled) return Promise.resolve();
-        return origShow.apply(this, args);
-      };
+      // Only secure pages have service workers
+      if (window.ServiceWorkerRegistration) {
+        const origShow = ServiceWorkerRegistration.prototype.showNotification;
+        ServiceWorkerRegistration.prototype.showNotification = function(...args) {
+          if (!window.__siloNotifEnabled) return Promise.resolve();
+          return origShow.apply(this, args);
+        };
+      }
       // Intercept WindowClient.focus() — Gmail Service Workers call this
       // and it bypasses the preload window.focus() override
       if (window.WindowClient && window.WindowClient.prototype) {
