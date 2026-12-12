@@ -13,6 +13,9 @@
  * - `Page.reload` runs `location.reload()`: on a webview, Chromium would reload the app window.
  * - `Storage.getCookies` and `Storage.setCookies` without a context use the silo's cookie store.
  * - `Browser.close` and `Browser.setDownloadBehavior` are answered here and never reach Chromium.
+ * - Keys and text wait until their page has the window's focus: Chromium hands them to whichever
+ *   webview has it, so two silos driven at once would type into each other.
+ * - A dialog on a page that a client drives is left to the client: Silo doesn't show it.
  * A page's own endpoint (`/devtools/page/<id>`) is a session on that page through the browser
  * endpoint, under the same rules as a page session there.
  *
@@ -69,6 +72,16 @@ const NEW_TAB_MS = 10_000
  *  opening at once would both take the first to appear */
 const opening = new Map<string, Promise<void>>()
 
+const TYPING = /^Input\.(dispatchKeyEvent|insertText|imeSetComposition)$/
+const TYPING_MS = 10_000
+/** What can free a page that a key is waiting for: these don't wait behind it */
+const FREES_PAGE =
+  /^(Page\.handleJavaScriptDialog|Runtime\.terminateExecution|Debugger\.resume|Fetch\.(continue\w+|fulfillRequest|failRequest|getResponseBody))$/
+const LEAVES_PAGE = /^Page\.(navigate|reload)/
+const FOCUS_TURN_MS = 250
+/** Over the 5 s Chromium itself waits for a page that doesn't answer a press */
+const PRESS_MS = 6000
+
 let config: AutomationConfig | null = null
 
 const validPort = (port: unknown): port is number =>
@@ -121,6 +134,9 @@ export function startAutomation(): void {
   ipcMain.on('automation:reply', (_event, id: unknown, result: unknown) => {
     if (typeof id !== 'number') return
     pendingRequests.get(id)?.((result ?? {}) as RendererResult)
+  })
+  app.on('web-contents-created', (_event, wc) => {
+    if (wc.getType() === 'webview') keepDialogs(wc)
   })
   for (const entry of config.silos) servePort(entry, config.internalPort)
 }
@@ -178,6 +194,140 @@ function withTimeout<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T
 
 const delay = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms))
 
+/** Silos take turns to ask for the focus, so that two typing at once don't keep taking it from
+ *  each other. A page that won't take it holds the others up for one turn at most */
+let focusTurn: Promise<void> = Promise.resolve()
+/** When each page was sent the press it hasn't answered. One at a time: several on a page that hangs
+ *  would keep the focus from the other silos until it wakes up */
+const pressed = new WeakMap<WebContents, number>()
+
+function pressForFocus(wc: WebContents): void {
+  if (Date.now() - (pressed.get(wc) ?? 0) < PRESS_MS) return
+  pressed.set(wc, Date.now())
+  if (!wc.debugger.isAttached()) wc.debugger.attach('1.3')
+  // The press of no button moves the focus as a click does, and the page gets no mouse event
+  const params = { type: 'mousePressed', x: 0, y: 0, button: 'none', clickCount: 0 }
+  const done = (): boolean => pressed.delete(wc)
+  wc.debugger.sendCommand('Input.dispatchMouseEvent', params).then(done, done)
+}
+
+/**
+ * Chromium hands keys and text to the page with the window's focus, whichever page a client
+ * names: typing in one silo can land in another. So a key only leaves in the very task that
+ * finds the focus on its page, where nothing can move it in between.
+ * Resolves once the key is on its way, to Chromium's answer; throws if it never left.
+ */
+async function typeInto(
+  wc: WebContents,
+  method: string,
+  params: Reply,
+  unwanted: () => boolean
+): Promise<{ answer: Promise<Reply> }> {
+  let answer: Promise<Reply> | undefined
+  const leave = (): boolean => {
+    if (answer) return true
+    if (unwanted() || wc.isDestroyed()) throw new Error('The page is gone: nothing was typed')
+    // Not isFocused(): always false while the window isn't the active one, as under automation
+    if (!wc.focusedFrame) return false
+    if (!wc.debugger.isAttached()) wc.debugger.attach('1.3')
+    answer = wc.debugger.sendCommand(method, params)
+    answer.catch(() => undefined)
+    return true
+  }
+  const askForFocus = async (): Promise<void> => {
+    const end = Date.now() + FOCUS_TURN_MS
+    // More than one may be needed: a page with a dialog open answers the press and takes nothing,
+    // and the first one after Silo starts only reaches the window
+    while (!leave() && Date.now() < end) {
+      pressForFocus(wc)
+      await delay(5)
+    }
+  }
+  const deadline = Date.now() + TYPING_MS
+  while (!leave()) {
+    if (Date.now() > deadline) {
+      throw new Error('The page is busy or has a dialog open: nothing was typed')
+    }
+    const turn = focusTurn.then(askForFocus)
+    focusTurn = turn.catch(() => undefined)
+    await turn
+  }
+  return { answer: answer as unknown as Promise<Reply> }
+}
+
+/** Every client's */
+const bridges = new Set<BrowserBridge>()
+interface OpenDialog {
+  wc: WebContents
+  answer: (ok: boolean, text: string) => void
+  /** The sessions that were told of it, the only ones that can answer it; none = the user's, in a box */
+  heardBy?: string[]
+}
+
+/** One that a client answered stays until its page leaves: answering it again does nothing */
+const dialogs = new Set<OpenDialog>()
+/** A navigation that ends in neither of its events stops counting as one */
+const LEAVING_MS = 30_000
+
+function dismissDialogs(which: (dialog: OpenDialog) => boolean): void {
+  for (const dialog of [...dialogs].filter(which)) {
+    dialogs.delete(dialog)
+    try {
+      // Electron only lets go of its boxes through this event of its own
+      if (!dialog.heardBy) (dialog.wc as unknown as NodeJS.EventEmitter).emit('-cancel-dialogs')
+      dialog.answer(false, '')
+    } catch (err) {
+      console.error('[automation] dialog:', err)
+    }
+  }
+}
+
+/**
+ * A dialog on a page that a client drives is the client's to answer. Electron would also open its
+ * own box, on the user's screen even with Silo's window off it, and leave it there, with the page
+ * stopped behind it, when the client goes without answering. Once no session that heard of it is
+ * left, it is dismissed. Electron opens the box from this event of its own.
+ */
+function keepDialogs(wc: WebContents): void {
+  const events = wc as unknown as NodeJS.EventEmitter
+  const box = events.listeners('-run-dialog')
+  let leavingUntil = 0
+  events.removeAllListeners('-run-dialog')
+  events.on('-run-dialog', (info: unknown, answer: OpenDialog['answer']) => {
+    if (Date.now() < leavingUntil) return answer(false, '')
+    const sessions = [...bridges].flatMap((bridge) => bridge.sessionsOn(wc))
+    const dialog: OpenDialog = { wc, answer }
+    dialogs.add(dialog)
+    if (sessions.length > 0) {
+      dialog.heardBy = sessions.filter(([, page]) => page.hearsDialogs).map(([id]) => id)
+      return dismissLeftDialogs()
+    }
+    const close: OpenDialog['answer'] = (ok, text) => {
+      if (dialogs.delete(dialog)) answer(ok, text)
+    }
+    box.forEach((open) => open(info, close))
+  })
+  const forget = (): void => {
+    for (const dialog of dialogs) if (dialog.wc === wc) dialogs.delete(dialog)
+  }
+  events.on('-cancel-dialogs', forget)
+  // Only a navigation the page asked for waits for its dialogs. One left open in any other stops
+  // the new page, and Chromium aborted, with every silo, when a client went after it
+  wc.on('did-start-navigation', ({ isMainFrame, isSameDocument, initiator }) => {
+    if (!isMainFrame || isSameDocument || initiator) return
+    leavingUntil = Date.now() + LEAVING_MS
+    dismissDialogs((dialog) => dialog.wc === wc)
+  })
+  wc.on('did-navigate', () => (leavingUntil = 0))
+  wc.on('did-stop-loading', () => (leavingUntil = 0))
+  wc.on('destroyed', forget)
+}
+
+function dismissLeftDialogs(): void {
+  const hears = (id: string): boolean => [...bridges].some((bridge) => bridge.hearsDialogs(id))
+  dismissDialogs(({ heardBy }) => heardBy !== undefined && !heardBy.some(hears))
+}
+
 interface WebviewTarget {
   targetId: string
   browserContextId: string
@@ -213,27 +363,26 @@ function lookupTarget(wc: WebContents): Promise<WebviewTarget | null> {
   return found
 }
 
+/** All asked at once: one after another, a few that don't answer added up to seconds */
+const siloTargets = (groupId: string): Promise<Array<WebviewTarget | null>> =>
+  Promise.all(siloWebviews(siloSession(groupId)).map((wc) => lookupTarget(wc)))
+
 /** A silo's browser context is fixed for the life of the app: learned once */
 const contextOfGroup = new Map<string, string>()
 
 async function siloContext(groupId: string): Promise<string | null> {
   const known = contextOfGroup.get(groupId)
   if (known) return known
-  for (const wc of siloWebviews(siloSession(groupId))) {
-    const target = await lookupTarget(wc)
-    if (target) {
-      contextOfGroup.set(groupId, target.browserContextId)
-      return target.browserContextId
-    }
-  }
-  return null
+  const target = (await siloTargets(groupId)).find((found) => found !== null)
+  if (!target) return null
+  contextOfGroup.set(groupId, target.browserContextId)
+  return target.browserContextId
 }
 
 async function webviewOfTarget(groupId: string, targetId: string): Promise<WebContents | null> {
-  for (const wc of siloWebviews(siloSession(groupId))) {
-    if ((await lookupTarget(wc))?.targetId === targetId) return wc
-  }
-  return null
+  const webviews = siloWebviews(siloSession(groupId))
+  const targets = await Promise.all(webviews.map((wc) => lookupTarget(wc)))
+  return webviews[targets.findIndex((target) => target?.targetId === targetId)] ?? null
 }
 
 const asPage = (info: TargetInfo): TargetInfo =>
@@ -372,11 +521,7 @@ async function answerHttp(
       const targets = (await fetchJson(internalPort, '/json/list')) as Array<
         Record<string, unknown>
       >
-      const ids = new Set<string>()
-      for (const wc of siloWebviews(siloSession(groupId))) {
-        const target = await lookupTarget(wc)
-        if (target) ids.add(target.targetId)
-      }
+      const ids = new Set((await siloTargets(groupId)).map((target) => target?.targetId))
       for (const t of targets) {
         if (typeof t.id !== 'string' || !ids.has(t.id)) continue
         list.push({
@@ -450,6 +595,10 @@ interface PageSession {
   targetId: string
   /** The browser session it was attached through (Playwright's newCDPSession); none = root */
   parent?: string
+  /** Another site's frame inside a page, with a target of its own */
+  isFrame?: boolean
+  /** Its client turned Page events on: the ones that tell of a dialog */
+  hearsDialogs?: boolean
 }
 
 class BrowserBridge {
@@ -467,6 +616,8 @@ class BrowserBridge {
   private known = new Set<string>()
   /** Sidebar tabs the client closed: they stay open in Silo, but not for this client */
   private hidden = new Set<string>()
+  /** Page sessions with a key on its way out: what the client sent after it waits behind */
+  private held = new Map<string, Message[]>()
   private autoAttach = false
   private attachWaiters = new Map<string, () => void>()
   private events: Promise<void> = Promise.resolve()
@@ -482,6 +633,11 @@ class BrowserBridge {
     /** Set for a page endpoint (`/devtools/page/<id>`) */
     private pageTarget?: string
   ) {
+    bridges.add(this)
+    client.on('close', () => {
+      bridges.delete(this)
+      dismissLeftDialogs()
+    })
     if (pageTarget) this.pageQueue = []
     client.on('message', (data) => {
       if (this.pageQueue) this.pageQueue.push(data.toString())
@@ -490,8 +646,18 @@ class BrowserBridge {
     void this.connect(internalPort)
   }
 
-  private handle(text: string): void {
-    void this.fromClient(text).catch((err) => console.error('[automation] request:', err))
+  sessionsOn(wc: WebContents): [string, PageSession][] {
+    return [...this.pageSessions].filter(
+      ([, { targetId }]) => webContents.fromDevToolsTargetId(targetId) === wc
+    )
+  }
+
+  hearsDialogs(sessionId: string): boolean {
+    return this.pageSessions.get(sessionId)?.hearsDialogs === true
+  }
+
+  private handle(request: string | Message): void {
+    void this.fromClient(request).catch((err) => console.error('[automation] request:', err))
   }
 
   /** Chromium's browser endpoint needs its own id: read it from /json/version */
@@ -588,6 +754,34 @@ class BrowserBridge {
     )
   }
 
+  /** Keys and text: only to the page they name */
+  private async type(msg: Message, targetId: string): Promise<void> {
+    const sessionId = msg.sessionId as string
+    const after: Message[] = []
+    const closed = (): boolean => this.client.readyState !== WebSocket.OPEN
+    this.held.set(sessionId, after)
+    try {
+      // The key leaves through the page's own debugger: what the client sent before goes first
+      await this.call('Target.getTargetInfo', {}, sessionId)
+      const wc = webContents.fromDevToolsTargetId(targetId)
+      if (!wc) throw new Error('The page is gone: nothing was typed')
+      const { answer } = await typeInto(wc, msg.method as string, msg.params ?? {}, closed)
+      void answer.then(
+        (result) => this.reply(msg, result ?? {}),
+        (err: Error) => this.fail(msg, err.message)
+      )
+    } catch (err) {
+      const { message } = err as Error
+      this.fail(msg, message)
+      // The keys right behind it would each wait as long, to end the same
+      while (after.length > 0 && TYPING.test(after[0].method ?? '')) {
+        this.fail(after.shift() as Message, message)
+      }
+    }
+    this.held.delete(sessionId)
+    if (!closed()) after.forEach((next) => this.handle(next))
+  }
+
   /** Fire and forget */
   private send(method: string, params: Reply = {}, sessionId?: string): void {
     this.toChromium({ method, params, ...(sessionId ? { sessionId } : {}) }, { internal: () => {} })
@@ -666,9 +860,16 @@ class BrowserBridge {
         if (this.known.has(String(params.targetId))) this.toClient(msg)
         return
       }
-      if (msg.method === 'Target.attachedToTarget') this.childSessions.add(String(params.sessionId))
-      if (msg.method === 'Target.detachedFromTarget') {
-        this.childSessions.delete(String(params.sessionId))
+      if (msg.method === 'Target.detachedFromTarget') this.forget(String(params.sessionId))
+      if (msg.method === 'Target.attachedToTarget') {
+        const info = params.targetInfo as TargetInfo
+        const id = String(params.sessionId)
+        if (info.type === 'page' || info.type === 'webview') {
+          // A whole page, attached from another's session: not one of that page's frames or workers
+          this.pageSessions.set(id, { targetId: info.targetId, parent: sessionId })
+          return this.toClient({ ...msg, params: { ...params, targetInfo: asPage(info) } })
+        }
+        this.childSessions.add(id)
       }
       return this.toClient(msg)
     }
@@ -689,7 +890,11 @@ class BrowserBridge {
           }
           return this.send('Target.detachFromTarget', { sessionId }, msg.sessionId)
         }
-        this.pageSessions.set(sessionId, { targetId: info.targetId, parent: msg.sessionId })
+        this.pageSessions.set(sessionId, {
+          targetId: info.targetId,
+          parent: msg.sessionId,
+          isFrame: info.type === 'iframe'
+        })
         this.known.add(info.targetId)
         this.toClient({ ...msg, params: { ...params, targetInfo: asPage(info) } })
         this.attachWaiters.get(info.targetId)?.()
@@ -697,14 +902,7 @@ class BrowserBridge {
       }
       case 'Target.detachedFromTarget': {
         const sessionId = String(params.sessionId)
-        if (this.browserSessions.delete(sessionId)) {
-          // Pages attached through it go with it
-          for (const [id, page] of this.pageSessions) {
-            if (page.parent === sessionId) this.pageSessions.delete(id)
-          }
-          return this.toClient(msg)
-        }
-        if (this.pageSessions.delete(sessionId)) this.toClient(msg)
+        if (this.forget(sessionId)) this.toClient(msg)
         return
       }
       case 'Target.targetCreated':
@@ -728,12 +926,21 @@ class BrowserBridge {
     }
   }
 
+  /** Lets go of a session, with the pages attached through it */
+  private forget(sessionId: string): boolean {
+    const all = [this.browserSessions, this.pageSessions, this.childSessions]
+    const had = all.map((sessions) => sessions.delete(sessionId)).includes(true)
+    for (const [id, page] of [...this.pageSessions]) if (page.parent === sessionId) this.forget(id)
+    dismissLeftDialogs()
+    return had
+  }
+
   // ── From the client ──
 
-  private async fromClient(text: string): Promise<void> {
+  private async fromClient(request: string | Message): Promise<void> {
     let msg: Message
     try {
-      msg = JSON.parse(text) as Message
+      msg = typeof request === 'string' ? (JSON.parse(request) as Message) : request
     } catch {
       return
     }
@@ -746,6 +953,23 @@ class BrowserBridge {
       const page = this.pageSessions.get(sessionId)
       if (!page && !this.childSessions.has(sessionId)) {
         return this.fail(msg, 'No session with given id')
+      }
+      const held = this.held.get(sessionId)
+      if (held && !FREES_PAGE.test(msg.method)) {
+        held.push(msg)
+        return
+      }
+      // On a frame's own session Chromium types into that frame, with or without the focus
+      if (page && !page.isFrame && TYPING.test(msg.method)) return this.type(msg, page.targetId)
+      if (page && (msg.method === 'Page.enable' || msg.method === 'Page.disable')) {
+        page.hearsDialogs = msg.method === 'Page.enable'
+        dismissLeftDialogs()
+      }
+      const frameId = msg.params?.frameId ?? page?.targetId
+      if (page && !page.isFrame && frameId === page.targetId && LEAVES_PAGE.test(msg.method)) {
+        // With a beforeunload Chromium asks the page first, and one stopped at a dialog doesn't answer
+        const wc = webContents.fromDevToolsTargetId(page.targetId)
+        dismissDialogs((dialog) => dialog.wc === wc)
       }
       if (page && msg.method === 'Page.reload') {
         // On a webview Chromium reloads the outermost frame: Silo's own window
@@ -794,6 +1018,9 @@ class BrowserBridge {
       case 'Browser.resetPermissions':
       case 'Browser.setPermission':
         return this.fail(msg, 'Not available through a silo: permissions are asked in Silo')
+      // What it wraps wouldn't go through this bridge: the keys' focus, the silo's cookies
+      case 'Target.sendMessageToTarget':
+        return this.fail(msg, 'Not available through a silo: attach with flatten')
       case 'Browser.crash':
       case 'Browser.crashGpuProcess':
         return this.fail(msg, 'Not available through a silo')
@@ -833,7 +1060,11 @@ class BrowserBridge {
         }
         return this.forward(msg, async (answer) => {
           const sessionId = answer.result?.sessionId
-          if (typeof sessionId === 'string' && !this.pageSessions.has(sessionId)) {
+          if (
+            typeof sessionId === 'string' &&
+            !this.pageSessions.has(sessionId) &&
+            !this.childSessions.has(sessionId)
+          ) {
             this.pageSessions.set(sessionId, {
               targetId: String(params.targetId),
               parent: msg.sessionId
